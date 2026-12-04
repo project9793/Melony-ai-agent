@@ -1,104 +1,180 @@
-name: Build Signed APK
+name: Build & Release APK
+
+# Signed release APK on every push to main, and a GitHub Release on v* tags.
+# Put this file at .github/workflows/android-release.yml
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write        # needed to create the GitHub Release
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  apk:
+  build:
+    name: Signed release APK
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
+    timeout-minutes: 40
 
-      - uses: actions/setup-java@v4
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ---------------------------------------------------------------
+      # The Gradle project currently lives inside MelonyAIAgent.zip.
+      # If you later move the project to the repo root, this step picks
+      # it up automatically and the unzip branch is never used.
+      # ---------------------------------------------------------------
+      - name: Locate Gradle project
+        id: project
+        run: |
+          set -euo pipefail
+          if [ -f build.gradle.kts ] || [ -f build.gradle ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+            echo "Using Gradle project at repository root."
+          elif [ -f MelonyAIAgent.zip ]; then
+            rm -rf ._project && mkdir -p ._project
+            unzip -q -o MelonyAIAgent.zip -d ._project
+            SETTINGS=$(find ._project -maxdepth 4 \( -name settings.gradle.kts -o -name settings.gradle \) | head -1)
+            if [ -z "$SETTINGS" ]; then
+              echo "::error::MelonyAIAgent.zip does not contain a Gradle project."
+              exit 1
+            fi
+            echo "dir=$(dirname "$SETTINGS")" >> "$GITHUB_OUTPUT"
+            echo "Unpacked project from MelonyAIAgent.zip."
+          else
+            echo "::error::No Gradle project found (no build.gradle.kts and no MelonyAIAgent.zip)."
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
 
-      - uses: android-actions/setup-android@v3
-
-      - uses: gradle/actions/setup-gradle@v4
+      # Installs Gradle 8.7 and caches ~/.gradle, so the missing
+      # gradlew / gradle-wrapper.jar in the repo is not a problem.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.7
+          gradle-version: '8.7'
 
-      - name: Locate project
+      - name: Pick Gradle command
+        id: gradle
+        working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          exec > >(tee -a "$RUNNER_TEMP/all.log") 2>&1
-          ls -la
-          if [ -f settings.gradle.kts ]; then
-            echo "ROOT=$PWD" >> "$GITHUB_ENV"
+          if [ -x ./gradlew ]; then
+            echo "cmd=./gradlew" >> "$GITHUB_OUTPUT"
           else
-            mkdir -p _src
-            unzip -q MelonyAIAgent.zip -d _src
-            S=$(find _src -name settings.gradle.kts | head -1)
-            echo "settings found at: $S"
-            echo "ROOT=$PWD/$(dirname "$S")" >> "$GITHUB_ENV"
+            echo "cmd=gradle" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Prepare build settings
-        run: |
-          exec > >(tee -a "$RUNNER_TEMP/all.log") 2>&1
-          cd "$ROOT"
-          sed -i 's/isMinifyEnabled = true/isMinifyEnabled = false/' app/build.gradle.kts
-          sed -i 's/buildFeatures { viewBinding = true }/buildFeatures { viewBinding = true }\n    lint { checkReleaseBuilds = false; abortOnError = false }/' app/build.gradle.kts
-          grep -n "lint\|isMinify" app/build.gradle.kts
+      - name: Unit tests
+        continue-on-error: true          # a failing test must not block the APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: ${{ steps.gradle.outputs.cmd }} :app:testDebugUnitTest --stacktrace
 
-      - name: Build unsigned release
-        run: |
-          exec > >(tee -a "$RUNNER_TEMP/all.log") 2>&1
-          cd "$ROOT"
-          gradle :app:assembleRelease --stacktrace --console=plain
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-report
+          path: ${{ steps.project.outputs.dir }}/app/build/reports/tests/testDebugUnitTest
+          if-no-files-found: ignore
 
-      - name: Sign APK
+      # ---------------------------------------------------------------
+      # Signing.
+      # Add these repository secrets for a real release key:
+      #   KEYSTORE_BASE64    base64 of your .jks  (base64 -w0 release.jks)
+      #   KEYSTORE_PASSWORD  store password
+      #   KEY_ALIAS          key alias
+      #   KEY_PASSWORD       key password (defaults to store password)
+      # Without them the APK is still signed and installable, but with a
+      # throwaway CI key - fine for testing, not for the Play Store.
+      # ---------------------------------------------------------------
+      - name: Prepare signing key
+        id: signing
         env:
-          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
-          SECRET_KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          exec > >(tee -a "$RUNNER_TEMP/all.log") 2>&1
-          KS="$RUNNER_TEMP/melony.jks"
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > "$KS"
-            P="$SECRET_KS_PASS"; KP="$SECRET_KEY_PASS"; A="$SECRET_KEY_ALIAS"
+          set -euo pipefail
+          KS="$RUNNER_TEMP/release.jks"
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+            ALIAS="${KEY_ALIAS:-release}"
+            STOREPASS="${KEYSTORE_PASSWORD:?KEYSTORE_PASSWORD secret is missing}"
+            KEYPASS="${KEY_PASSWORD:-$STOREPASS}"
+            echo "Using keystore from repository secrets."
           else
-            echo "No saved key: generating a temporary one"
-            P=melony123456; KP=melony123456; A=melony
-            keytool -genkeypair -keystore "$KS" -alias "$A" -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "$P" -keypass "$KP" -dname "CN=Melony AI, O=Melony, C=IN"
+            STOREPASS="melony-ci-throwaway"
+            KEYPASS="melony-ci-throwaway"
+            ALIAS="melony-ci"
+            keytool -genkeypair -keystore "$KS" -storepass "$STOREPASS" -keypass "$KEYPASS" \
+              -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Melony CI, O=Melony, C=IN" >/dev/null 2>&1
+            echo "::warning::KEYSTORE_BASE64 secret not set - APK signed with a throwaway CI key."
           fi
-          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          echo "build-tools: $BT"
-          IN=$(ls "$ROOT"/app/build/outputs/apk/release/*.apk | head -1)
-          echo "input apk: $IN"
-          "$BT/zipalign" -p -f 4 "$IN" "$RUNNER_TEMP/aligned.apk"
-          "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$A" --ks-pass "pass:$P" --key-pass "pass:$KP" \
-            --out "$GITHUB_WORKSPACE/Melony-AI-release.apk" "$RUNNER_TEMP/aligned.apk"
-          "$BT/apksigner" verify "$GITHUB_WORKSPACE/Melony-AI-release.apk"
+          echo "store=$KS" >> "$GITHUB_OUTPUT"
+          echo "alias=$ALIAS" >> "$GITHUB_OUTPUT"
+          echo "storepass=$STOREPASS" >> "$GITHUB_OUTPUT"
+          echo "keypass=$KEYPASS" >> "$GITHUB_OUTPUT"
+
+      - name: Build signed release APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          ${{ steps.gradle.outputs.cmd }} :app:assembleRelease --stacktrace \
+            -x lintVitalRelease \
+            -Pandroid.injected.signing.store.file="${{ steps.signing.outputs.store }}" \
+            -Pandroid.injected.signing.store.password="${{ steps.signing.outputs.storepass }}" \
+            -Pandroid.injected.signing.key.alias="${{ steps.signing.outputs.alias }}" \
+            -Pandroid.injected.signing.key.password="${{ steps.signing.outputs.keypass }}"
+
+      - name: Collect and name APK
+        id: apk
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          SRC=$(find app/build/outputs/apk/release -name '*.apk' | head -1)
+          if [ -z "$SRC" ]; then
+            echo "::error::No release APK was produced."
+            exit 1
+          fi
+          VERSION=$(grep -oE 'versionName[[:space:]]*=[[:space:]]*"[^"]+"' app/build.gradle.kts 2>/dev/null \
+                    | head -1 | sed -E 's/.*"([^"]+)"/\1/')
+          NAME="MelonyAIAgent-${VERSION:-0.1.0}-build${{ github.run_number }}.apk"
+          cp "$SRC" "$NAME"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "path=$(pwd)/$NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Verify APK signature
+        run: |
+          APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | tail -1)
+          "$APKSIGNER" verify --print-certs "${{ steps.apk.outputs.path }}" | head -6
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: melony-release-apk
-          path: Melony-AI-release.apk
+          name: ${{ steps.apk.outputs.name }}
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
 
       - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1.${{ github.run_number }}
-          name: Melony AI v0.1.${{ github.run_number }}
-          files: Melony-AI-release.apk
-
-      - name: Show error summary
-        if: failure()
-        run: |
-          MSG=$(grep -iE "error|e: |FAILED|exception|what went wrong|not found|No such" "$RUNNER_TEMP/all.log" 2>/dev/null | head -n 12 | cut -c1-300 | sed ':a;N;$!ba;s/\n/%0A/g')
-          [ -z "$MSG" ] && MSG=$(tail -n 12 "$RUNNER_TEMP/all.log" 2>/dev/null | sed ':a;N;$!ba;s/\n/%0A/g')
-          echo "::error title=BUILD ERROR::$MSG"
+          name: Melony AI Agent ${{ github.ref_name }}
+          files: ${{ steps.apk.outputs.path }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
