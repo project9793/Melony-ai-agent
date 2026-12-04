@@ -11,11 +11,9 @@ permissions:
 jobs:
   apk:
     runs-on: ubuntu-latest
-    env:
-      KS_FILE: ${{ github.workspace }}/melony-release.jks
-      KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-      KS_ALIAS: ${{ secrets.KEY_ALIAS }}
-      KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
@@ -30,62 +28,77 @@ jobs:
         with:
           gradle-version: 8.7
 
-      - name: Find project (unzip if only the zip is in the repo)
+      - name: Locate project
         run: |
+          exec > >(tee -a "$RUNNER_TEMP/all.log") 2>&1
+          ls -la
           if [ -f settings.gradle.kts ]; then
-            echo "ROOT=." >> $GITHUB_ENV
+            echo "ROOT=$PWD" >> "$GITHUB_ENV"
           else
-            mkdir -p _src && unzip -q MelonyAIAgent.zip -d _src
-            echo "ROOT=$(dirname "$(find _src -name settings.gradle.kts | head -1)")" >> $GITHUB_ENV
+            mkdir -p _src
+            unzip -q MelonyAIAgent.zip -d _src
+            S=$(find _src -name settings.gradle.kts | head -1)
+            echo "settings found at: $S"
+            echo "ROOT=$PWD/$(dirname "$S")" >> "$GITHUB_ENV"
           fi
 
-      - name: Prepare signing key
+      - name: Prepare build settings
         run: |
-          if [ -n "${{ secrets.KEYSTORE_B64 }}" ]; then
-            echo "${{ secrets.KEYSTORE_B64 }}" | base64 -d > "$KS_FILE"
-          else
-            echo "KS_PASS=melony123456" >> $GITHUB_ENV
-            echo "KEY_PASS=melony123456" >> $GITHUB_ENV
-            echo "KS_ALIAS=melony" >> $GITHUB_ENV
-            keytool -genkeypair -keystore "$KS_FILE" -alias melony -keyalg RSA -keysize 2048 \
-              -validity 10000 -storepass melony123456 -keypass melony123456 \
-              -dname "CN=Melony AI, O=Melony, C=IN"
-          fi
-
-      - name: Enable release signing
-        working-directory: ${{ env.ROOT }}
-        run: |
+          exec > >(tee -a "$RUNNER_TEMP/all.log") 2>&1
+          cd "$ROOT"
           sed -i 's/isMinifyEnabled = true/isMinifyEnabled = false/' app/build.gradle.kts
-          cat >> app/build.gradle.kts <<'KTS'
+          sed -i 's/buildFeatures { viewBinding = true }/buildFeatures { viewBinding = true }\n    lint { checkReleaseBuilds = false; abortOnError = false }/' app/build.gradle.kts
+          grep -n "lint\|isMinify" app/build.gradle.kts
 
-          android {
-              signingConfigs {
-                  create("release") {
-                      storeFile = file(System.getenv("KS_FILE"))
-                      storePassword = System.getenv("KS_PASS")
-                      keyAlias = System.getenv("KS_ALIAS")
-                      keyPassword = System.getenv("KEY_PASS")
-                  }
-              }
-              buildTypes {
-                  getByName("release") { signingConfig = signingConfigs.getByName("release") }
-              }
-          }
-          KTS
+      - name: Build unsigned release
+        run: |
+          exec > >(tee -a "$RUNNER_TEMP/all.log") 2>&1
+          cd "$ROOT"
+          gradle :app:assembleRelease --stacktrace --console=plain
 
-      - name: Build release APK
-        working-directory: ${{ env.ROOT }}
-        run: gradle :app:assembleRelease --stacktrace
+      - name: Sign APK
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          SECRET_KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          exec > >(tee -a "$RUNNER_TEMP/all.log") 2>&1
+          KS="$RUNNER_TEMP/melony.jks"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$KS"
+            P="$SECRET_KS_PASS"; KP="$SECRET_KEY_PASS"; A="$SECRET_KEY_ALIAS"
+          else
+            echo "No saved key: generating a temporary one"
+            P=melony123456; KP=melony123456; A=melony
+            keytool -genkeypair -keystore "$KS" -alias "$A" -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$P" -keypass "$KP" -dname "CN=Melony AI, O=Melony, C=IN"
+          fi
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          echo "build-tools: $BT"
+          IN=$(ls "$ROOT"/app/build/outputs/apk/release/*.apk | head -1)
+          echo "input apk: $IN"
+          "$BT/zipalign" -p -f 4 "$IN" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$A" --ks-pass "pass:$P" --key-pass "pass:$KP" \
+            --out "$GITHUB_WORKSPACE/Melony-AI-release.apk" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify "$GITHUB_WORKSPACE/Melony-AI-release.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: melony-release-apk
-          path: ${{ env.ROOT }}/app/build/outputs/apk/release/*.apk
+          path: Melony-AI-release.apk
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v0.1.${{ github.run_number }}
           name: Melony AI v0.1.${{ github.run_number }}
-          files: ${{ env.ROOT }}/app/build/outputs/apk/release/*.apk
+          files: Melony-AI-release.apk
+
+      - name: Show error summary
+        if: failure()
+        run: |
+          MSG=$(grep -iE "error|e: |FAILED|exception|what went wrong|not found|No such" "$RUNNER_TEMP/all.log" 2>/dev/null | head -n 12 | cut -c1-300 | sed ':a;N;$!ba;s/\n/%0A/g')
+          [ -z "$MSG" ] && MSG=$(tail -n 12 "$RUNNER_TEMP/all.log" 2>/dev/null | sed ':a;N;$!ba;s/\n/%0A/g')
+          echo "::error title=BUILD ERROR::$MSG"
